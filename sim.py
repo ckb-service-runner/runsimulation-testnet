@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKB = 10 ** 8
 SECP_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"
@@ -378,6 +378,15 @@ class Rpc:
     def tip(self):
         return int(self.call("get_tip_block_number"), 16)
 
+    def indexer_tip(self, fallback):
+        """The last block the node's indexer has processed. Scans must not go past it: a block the
+        indexer has not reached yet looks empty, and skipping it loses the transactions in it."""
+        try:
+            r = self.call("get_indexer_tip")
+            return min(fallback, int(r["block_number"], 16)) if r else fallback
+        except (RpcError, KeyError, TypeError, ValueError):
+            return fallback
+
     def cells(self, script, script_type="lock", filt=None, limit=200, mode="exact", max_pages=10):
         key = {"script": script, "script_type": script_type, "script_search_mode": mode, "with_data": True}
         if filt:
@@ -459,7 +468,7 @@ class State:
         except FileNotFoundError:
             self.d = {}
         for k, v in {"jobs": {}, "switches": {}, "pending": {}, "months": {}, "stats": {},
-                     "runners_seen": {}, "anomalies": [], "scan_from": None}.items():
+                     "runners_seen": {}, "anomalies": [], "warnings": [], "scan_from": None}.items():
             self.d.setdefault(k, v)
 
     def save(self):
@@ -635,7 +644,8 @@ class Sim:
             if sent != h:
                 raise RuntimeError("node returned another tx hash %s != %s" % (sent, h))
             self.state.d["pending"][h] = {"inputs": [c["out_point"]["tx_hash"] + ":" + c["out_point"]["index"]
-                                                     for c in inputs], "label": label, "at": int(time.time())}
+                                                     for c in inputs], "label": label, "at": int(time.time()),
+                                          "tx": tx, "sent_at": int(time.time())}
             last = len(tx["outputs"]) - 1
             self.state.d["pending"][h]["change"] = {"out_point": {"tx_hash": h, "index": hex(last)},
                                                     "capacity": int(tx["outputs"][last]["capacity"], 16)}
@@ -650,28 +660,85 @@ class Sim:
             self.new_cells.append({"out_point": {"tx_hash": h, "index": hex(last)}, "capacity": int(o["capacity"], 16)})
         return h
 
+    # A sent transaction the node reports as "unknown" is not necessarily gone: a public RPC endpoint can
+    # be several nodes behind one name, and a slow transaction can still land hours later (2 Nov 2026: a
+    # job was given up after 2 h 40 min and committed 1 h 20 min after that). So "unknown" alone never
+    # drops a transaction. It is re-broadcast while its inputs are live, dropped only when an input was
+    # spent by another transaction or after PENDING_GIVE_UP_S, and a job that lands after it was dropped
+    # is found again by adopt_orphans().
+    PENDING_CHECK_S = 600
+    PENDING_RESEND_S = 1200
+    PENDING_GIVE_UP_S = 6 * 3600
+
+    def cell_status(self, key):
+        tx_h, idx = key.split(":")
+        try:
+            return self.rpc.call("get_live_cell", {"tx_hash": tx_h, "index": idx}, False)["status"]
+        except (RpcError, KeyError, TypeError):
+            return "error"
+
     def refresh_pending(self):
+        now = time.time()
         for h, p in list(self.state.d["pending"].items()):
-            st = None
+            r = None
             try:
                 r = self.rpc.call("get_transaction", h)
                 st = r["tx_status"]["status"] if r else "unknown"
             except RpcError:
                 st = "unknown"
             if st == "committed":
+                block = int(r["tx_status"]["block_number"], 16)
                 for s in self.state.d["switches"].values():
                     if s["state"] == "spending" and s["outpoint"] in p["inputs"]:
                         s["state"] = "consumed"
-                        s["consumed_block"] = int(r["tx_status"]["block_number"], 16)
-            if st == "committed" or st == "rejected" or (st == "unknown" and time.time() - p["at"] > 3600):
-                if st != "committed":
-                    log(self.dir, "tx_dropped", tx=h, status=st, what=p["label"])
-                    self.forget_tx(h)
+                        s["consumed_block"] = block
+                self.on_committed(h, p, block, now)
+                del self.state.d["pending"][h]
+                continue
+            reason = None
+            if st == "rejected":
+                reason = "rejected: %s" % ((r or {}).get("tx_status", {}).get("reason") or "")[:200]
+            elif st == "unknown" and now - p["at"] > self.PENDING_CHECK_S:
+                states = [self.cell_status(k) for k in p["inputs"]]
+                if "dead" in states:
+                    reason = "an input was spent by another transaction"
+                elif now - p["at"] > self.PENDING_GIVE_UP_S:
+                    reason = "not confirmed after %d h" % (self.PENDING_GIVE_UP_S // 3600)
+                elif p.get("tx") and now - p.get("sent_at", p["at"]) > self.PENDING_RESEND_S and not self.dry:
+                    try:
+                        self.rpc.call("send_transaction", p["tx"], "passthrough")
+                        log(self.dir, "tx_resent", tx=h, what=p["label"], age_s=int(now - p["at"]))
+                    except RpcError as e:
+                        if "Duplicated" not in str(e):
+                            log(self.dir, "tx_resend_failed", tx=h, what=p["label"], error=str(e)[:300])
+                    p["sent_at"] = int(now)
+            if reason:
+                log(self.dir, "tx_dropped", tx=h, status=st, what=p["label"], reason=reason)
+                self.warn("tx_dropped", "%s %s: %s" % (p["label"], h, reason))
+                self.forget_tx(h)
                 del self.state.d["pending"][h]
             else:
                 self.spent.update(p["inputs"])
                 if p.get("change"):  # unconfirmed change of our own: usable (CKB accepts chained txs)
                     self.new_cells.append(p["change"])
+
+    def on_committed(self, h, p, block, now):
+        for j in self.state.d["jobs"].values():
+            if j["outpoint"].startswith(h + ":"):
+                j["block"] = block
+                if block >= j["expiry"]:
+                    self.warn("job_landed_expired", "job %s (%s) committed at block %d, expiry %d (%d s after "
+                              "sending)" % (j["id"], j["kind"], block, j["expiry"], now - p["at"]), j["id"])
+
+    def warn(self, kind, text, job=None):
+        """Things that are not contract violations (those are ANOMALY) but need a look: dropped
+        transactions, jobs that landed already expired, job cells the simulator had lost."""
+        w = {"t": int(time.time()), "kind": kind, "text": text}
+        if job:
+            w["job"] = job
+        self.state.d["warnings"] = (self.state.d["warnings"] + [w])[-200:]
+        self.state.stat("warn_" + kind)
+        log(self.dir, "WARNING", **w)
 
     def forget_tx(self, h):
         """A transaction of ours was dropped: forget the jobs/switches it would have created."""
@@ -930,28 +997,132 @@ class Sim:
 
     # -- following jobs ----------------------------------------------------------------------
     def follow(self, tip):
-        jobs = {j["outpoint"]: j for j in self.state.d["jobs"].values() if j["state"] in ("open", "refunding")}
+        """Processes every transaction that consumed a job cell, from scan_from up to the indexer tip."""
+        to = self.rpc.indexer_tip(tip)
         frm = self.state.d["scan_from"]
         if frm is None:
-            frm = max(0, tip - 2000)
-        if not self.service_hash() or frm > tip:
-            self.state.d["scan_from"] = tip + 1 if frm is None else frm
+            frm = max(0, to - 2000)
+        if not self.service_hash() or frm > to:
+            self.state.d["scan_from"] = to + 1 if frm is None else frm
             return
-        seen = set()
-        txs = []
-        for e in self.rpc.transactions(self.job_type(), "type", frm, tip):
+        self.follow_range(frm, to)
+        self.state.d["scan_from"] = to + 1
+
+    def follow_range(self, frm, to):
+        """Applies the job consumptions in blocks frm..to, in chain order. The map from out point to job
+        is updated after each settlement: an Every job recreated by one run is consumed again by the next
+        run, often within the same scan (before 0.2.0 the second run was missed and the job stayed "open"
+        on a spent out point for good)."""
+        jobs = {j["outpoint"]: j for j in self.state.d["jobs"].values() if j["state"] in ("open", "refunding")}
+        if not jobs:
+            return 0
+        seen, txs = set(), []
+        for e in self.rpc.transactions(self.job_type(), "type", frm, to):
             if e["io_type"] == "input" and e["tx_hash"] not in seen:
                 seen.add(e["tx_hash"])
                 txs.append(e)
+        txs.sort(key=lambda e: (int(e["block_number"], 16), int(e.get("tx_index", "0x0"), 16)))
+        n = 0
         for e in txs:
             r = self.rpc.call("get_transaction", e["tx_hash"])
             tx = r["transaction"]
             block = int(e["block_number"], 16)
             for i, inp in enumerate(tx["inputs"]):
                 op = inp["previous_output"]["tx_hash"] + ":" + inp["previous_output"]["index"]
-                if op in jobs:
-                    self.on_job_consumed(jobs[op], tx, i, block)
-        self.state.d["scan_from"] = tip + 1
+                job = jobs.pop(op, None)
+                if job is None:
+                    continue
+                self.on_job_consumed(job, tx, i, block)
+                n += 1
+                if job["state"] in ("open", "refunding"):  # recreated (Every): follow its new cell
+                    jobs[job["outpoint"]] = job
+        return n
+
+    def reconcile(self, tip):
+        """Repairs jobs whose recorded cell is already spent although no consumption was applied (missed
+        by an earlier version, or by a scan the indexer was behind on): scans again from the block that
+        created the recorded cell. Returns False while some job could not be resolved."""
+        lost = []
+        for j in self.state.d["jobs"].values():
+            if j["state"] not in ("open", "refunding"):
+                continue
+            if any(j["outpoint"] in p["inputs"] for p in self.state.d["pending"].values()):
+                continue  # our refund is on its way
+            if self.cell_status(j["outpoint"]) == "dead":
+                lost.append(j)
+        if not lost:
+            return True
+        frm = None
+        for j in lost:
+            b = j.get("block")
+            if b is None:
+                try:
+                    r = self.rpc.call("get_transaction", j["outpoint"].split(":")[0])
+                    b = int(r["tx_status"]["block_number"], 16)
+                except (RpcError, KeyError, TypeError, ValueError):
+                    return False
+            frm = b if frm is None else min(frm, b)
+        to = min(self.rpc.indexer_tip(tip), (self.state.d["scan_from"] or tip + 1) - 1)
+        if frm > to:
+            return False
+        before = {j["id"]: (j["state"], j["outpoint"]) for j in lost}
+        self.follow_range(frm, to)
+        fixed = [j for j in lost if (j["state"], j["outpoint"]) != before[j["id"]]]
+        for j in fixed:
+            self.warn("job_reconciled", "job %s (%s) was still open on a spent cell; now %s%s"
+                      % (j["id"], j["kind"], j["state"], "" if j["state"] != "open" else " on " + j["outpoint"]),
+                      j["id"])
+        return len(fixed) == len(lost)
+
+    def adopt_orphans(self, tip):
+        """Finds live job cells that refund to the simulator but that it does not track (a creation it
+        gave up on that landed later, or a lost recreation) and tracks them again, so that they are
+        followed and refunded after expiry like any other job."""
+        tracked = {j["outpoint"] for j in self.state.d["jobs"].values() if j["state"] in ("open", "refunding")}
+        pending_in = set()
+        for p in self.state.d["pending"].values():
+            pending_in.update(p["inputs"])
+        try:
+            cells = self.rpc.cells(self.job_type(), "type", limit=200, max_pages=5)
+        except RpcError as e:
+            log(self.dir, "orphan_scan_failed", error=str(e))
+            return
+        inv_t = {v: k for k, v in TRIGGERS.items()}
+        for c in cells:
+            key = c["out_point"]["tx_hash"] + ":" + c["out_point"]["index"]
+            if key in tracked or key in pending_in:
+                continue
+            try:
+                d = h2b(c["output_data"])
+                job = decode_job(d)
+                f0 = mol_table_fields(d, 8)[0]
+            except (ValueError, IndexError):
+                continue
+            if job["refund_lock_hash"] != self.lock_hash:
+                continue
+            pl = job["payload"]
+            if pl[:4] == b"CSRW":
+                pl = pl[41:]
+            mode = {v: k for k, v in MODES.items()}.get(pl[5] if pl[:4] == b"CSRS" and len(pl) > 5 else -1, "unknown")
+            trigger = inv_t.get(job["trigger"], "on_demand")
+            tvalue = int.from_bytes(f0[-8:], "little") if trigger != "on_demand" else 0
+            kind = {"ok": {"at_block": "timed", "every": "every"}.get(trigger, "ok"), "fail": "fail",
+                    "crt_release": "crt", "crt_cleanup": "crt_cleanup", "crowdcell": "crowdcell"}.get(mode, mode)
+            expect = {"fail": "never", "crowdcell": "either", "unknown": "either"}.get(mode, "settle")
+            cap = int(c["output"]["capacity"], 16)
+            jid = c["out_point"]["tx_hash"][2:18]
+            if jid in self.state.d["jobs"]:
+                jid = jid[:12] + "%04x" % (int(c["out_point"]["index"], 16) & 0xFFFF)
+            j = {"id": jid, "kind": kind, "mode": mode, "trigger": trigger, "tvalue": tvalue,
+                 "runs": job["runs"], "runs_done": 0, "tip": job["tip"], "max_fee": job["max_fee"], "capacity": cap,
+                 "expiry": job["expiry_block"], "outpoint": key, "expect": expect, "state": "open",
+                 "created": int(time.time()), "settlements": [], "fee": 0, "adopted": True,
+                 "block": int(c["block_number"], 16)}
+            if not self.dry:
+                self.state.d["jobs"][jid] = j
+            self.warn("job_adopted", "untracked job cell %s (%s, expiry %d, tip now %d) is tracked again"
+                      % (key, kind, j["expiry"], tip), jid)
+
 
     def on_job_consumed(self, job, tx, i, block):
         h = tx["hash"]
@@ -1128,6 +1299,11 @@ class Sim:
             self.state.save()
             return
         self.follow(tip)
+        try:
+            if self.reconcile(tip):  # only when every tracked job is consistent, or a lost Every job's
+                self.adopt_orphans(tip)  # live cell would be adopted a second time
+        except (RpcError, OSError) as e:
+            log(self.dir, "reconcile_failed", error=str(e))
         self.refunds(tip)
         self.switches(tip)
         p = 1 - math.exp(-float(self.cfg["tick_minutes"]) / float(self.cfg["mean_interval_minutes"]))
@@ -1155,7 +1331,11 @@ class Sim:
             "budget_left_now_ckb": self.budget_left() / CKB, "jobs_by_state": by,
             "stats": self.state.d["stats"], "runners_seen": {k: dict(v, tips=v["tips"] / CKB)
                                                              for k, v in self.state.d["runners_seen"].items()},
-            "anomalies": self.state.d["anomalies"][-10:], "pending_txs": len(self.state.d["pending"]),
+            "anomalies": self.state.d["anomalies"][-10:], "warnings": self.state.d["warnings"][-10:],
+            "pending_txs": len(self.state.d["pending"]),
+            "open_jobs": [{"id": j["id"], "kind": j["kind"], "state": j["state"], "expiry": j["expiry"],
+                           "outpoint": j["outpoint"], "runs_left": j["runs"] - len(j["settlements"])}
+                          for j in jobs if j["state"] in ("open", "refunding")],
         }
 
 

@@ -23,6 +23,8 @@ A share of the jobs is **addressed to one registered runner** (`assign_fraction`
 
 **Verification.** For every settlement the simulator checks: the runner wallet output grew by at least the tip; the recreated job (or the refund to the simulator) sits at the job input's index with at least capacity − tip − max fee; the run was not before its trigger block; a `fail` job never settled; a CRT release did not settle after its switch was revoked. Anything else is logged as `ANOMALY` and kept in the state file.
 
+**Keeping track of its jobs.** Each tick follows the job cells up to the node's *indexer* tip (never past it), applies consumptions in chain order, and checks that every job it thinks is open still sits on a live cell; one that does not is scanned again from the block that created that cell (`job_reconciled`). A sent transaction the node does not know (`unknown`) is not given up: it is re-broadcast every 20 minutes while its inputs are live, and dropped only when an input was spent by another transaction or after 6 hours. Any live job cell that refunds to the simulator but is not tracked (for example a creation that landed after it was dropped) is tracked again (`job_adopted`) and refunded after expiry like any other. These events, and a job that landed already expired (`job_landed_expired`), are **warnings**: shown in `status` under `warnings`, logged as `WARNING`, not anomalies, because the contracts did nothing wrong. `status` also lists `open_jobs`.
+
 Honest limits: CRT has no code yet, so `crt` simulates its on-chain pattern with the simulator's own switch cells, not CRT's key handling. `crowdcell` reads CrowdCell cells but does not finalize campaigns (CrowdCell's own bot does that).
 
 ## How it is built
@@ -56,6 +58,8 @@ sudo -u runsim python3 /opt/runsim/sim.py --config /etc/runsim/runsim.ini status
 
 Configuration: `deploy/runsim.ini.example` (every key optional).
 
+Update: `cd runsimulation-testnet && git pull && sudo bash deploy/install.sh` (keeps `/etc/runsim/runsim.ini`, the key and the state; the timer runs the new version at its next tick).
+
 ## Take part as a runner
 
 On a CSR runner (v0.4.x, registered on testnet, `runtime.enabled = true`):
@@ -85,6 +89,7 @@ The code hash is the blake2b data hash of `service/simsvc.elf`; rebuild it with 
 ## Tests
 
 - `python3 sim.py selftest`: offline (secp256k1 vectors, addresses, job encoding).
+- `python3 -m unittest discover -s test -p 'test_*.py'`: offline job tracking against a fake chain (several Every runs in one scan, repair of a job left on a spent cell, indexer lag, slow transactions, adoption of a lost job cell).
 - `test/devnet-e2e.mjs`: the full loop on a local CKB devnet with a real, registered CSR runner: every job kind, settlement, failure, refund, CRT revocation and release, budget ledger, runner wallet = tips seen. Run it from a `ckb-service-runner` checkout (instructions at the top of the file).
 
 ## License
