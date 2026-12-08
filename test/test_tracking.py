@@ -66,8 +66,8 @@ class FakeRpc(sim.Rpc):
             t = self.txs.get(p[0]["tx_hash"])
             if not t or t["status"] != "committed":
                 return {"status": "unknown", "cell": None}
-            if self.spender(key):
-                return {"status": "dead", "cell": None}
+            if self.spender(key):  # what a CKB node answers for a spent cell
+                return {"status": "unknown", "cell": None}
             o = t["tx"]["outputs"][int(p[0]["index"], 16)]
             return {"status": "live", "cell": {"output": o}}
         if method == "get_transactions":

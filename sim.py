@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKB = 10 ** 8
 SECP_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"
@@ -715,6 +715,21 @@ class Sim:
         except (RpcError, KeyError, TypeError):
             return "error"
 
+    def is_spent(self, key):
+        """True when the cell was created on chain and is no longer live. A CKB node answers get_live_cell for a
+        spent cell with "unknown" (not only "dead"), so "unknown" counts as spent once the creating transaction
+        is committed (runsim 0.2.0 waited for "dead" and never repaired the jobs it had lost)."""
+        st = self.cell_status(key)
+        if st == "dead":
+            return True
+        if st != "unknown":
+            return False
+        try:
+            r = self.rpc.call("get_transaction", key.split(":")[0])
+            return bool(r) and r["tx_status"]["status"] == "committed"
+        except (RpcError, KeyError, TypeError):
+            return False
+
     def refresh_pending(self):
         now = time.time()
         for h, p in list(self.state.d["pending"].items()):
@@ -737,8 +752,7 @@ class Sim:
             if st == "rejected":
                 reason = "rejected: %s" % ((r or {}).get("tx_status", {}).get("reason") or "")[:200]
             elif st == "unknown" and now - p["at"] > self.PENDING_CHECK_S:
-                states = [self.cell_status(k) for k in p["inputs"]]
-                if "dead" in states:
+                if any(self.is_spent(k) for k in p["inputs"]):
                     reason = "an input was spent by another transaction"
                 elif now - p["at"] > self.PENDING_GIVE_UP_S:
                     reason = "not confirmed after %d h" % (self.PENDING_GIVE_UP_S // 3600)
@@ -1088,7 +1102,7 @@ class Sim:
                 continue
             if any(j["outpoint"] in p["inputs"] for p in self.state.d["pending"].values()):
                 continue  # our refund is on its way
-            if self.cell_status(j["outpoint"]) == "dead":
+            if self.is_spent(j["outpoint"]):
                 lost.append(j)
         if not lost:
             return True
