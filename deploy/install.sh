@@ -7,7 +7,7 @@ id runsim >/dev/null 2>&1 || useradd --system --home /var/lib/runsim --shell /us
 install -d -o root -g root -m 0755 /opt/runsim /opt/runsim/service /opt/runsim/deployments
 install -m 0644 sim.py /opt/runsim/sim.py
 install -m 0644 service/simsvc.elf /opt/runsim/service/simsvc.elf
-install -m 0644 deployments/csr-testnet.json /opt/runsim/deployments/csr-testnet.json
+install -m 0644 deployments/*.json /opt/runsim/deployments/
 install -d -o runsim -g runsim -m 0700 /var/lib/runsim
 install -d -m 0755 /etc/runsim
 [ -f /etc/runsim/runsim.ini ] || install -m 0644 deploy/runsim.ini.example /etc/runsim/runsim.ini

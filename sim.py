@@ -9,7 +9,7 @@ reports anything that should not happen. It never runs jobs itself.
 Python 3.8+ standard library only. One process per tick (systemd timer); state is one JSON file.
 
     python3 sim.py init                 create the key and print the address to fund
-    python3 sim.py status               balance, budget, open jobs, outcomes
+    python3 sim.py status               balance, budget, open jobs, outcomes, CSR deployment
     python3 sim.py deploy-service       publish service/simsvc.elf as a code cell (once)
     python3 sim.py tick [--dry-run]     one round: faucet, follow jobs, refunds, maybe a new job
     python3 sim.py faucet               ask the testnet faucet once for this month
@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CKB = 10 ** 8
 SECP_CODE_HASH = "0x9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8"
@@ -421,6 +421,7 @@ DEFAULTS = {
     "rpc_url": "https://testnet.ckb.dev/rpc",
     "data_dir": "/var/lib/runsim",
     "deployments": os.path.join(HERE, "deployments", "csr-testnet.json"),
+    "legacy_deployments": "deployments/csr-testnet-2026-10.json",
     "service_elf": os.path.join(HERE, "service", "simsvc.elf"),
     "address_prefix": "ckt",
     # money
@@ -516,6 +517,17 @@ class Sim:
         self.state = State(os.path.join(self.dir, "state.json"))
         with open(cfg["deployments"]) as f:
             self.dep = json.load(f)
+        # Older CSR deployments: new jobs never go there, but jobs created on them are still followed and refunded
+        # with that deployment's scripts and refund rule. Jobs without a "registry" field are from runsim <= 0.2.0,
+        # i.e. from the first legacy deployment.
+        self.legacy = []
+        for p in [x.strip() for x in cfg.get("legacy_deployments", "").split(",") if x.strip()]:
+            try:
+                with open(p if os.path.isabs(p) else os.path.join(HERE, p)) as f:
+                    self.legacy.append(json.load(f))
+            except OSError:
+                pass
+        self.deps = {d["registry_type_hash"]: d for d in [self.dep] + self.legacy}
         self.priv = self._load_key()
         args = blake2b(pubkey(self.priv))[:20]
         self.lock = {"code_hash": SECP_CODE_HASH, "hash_type": "type", "args": b2h(args)}
@@ -539,13 +551,18 @@ class Sim:
             return int(f.read().strip(), 16)
 
     # -- chain helpers -----------------------------------------------------------------------
-    def script(self, name, args):
-        s = self.dep["scripts"][name]
+    def script(self, name, args, dep=None):
+        s = (dep or self.dep)["scripts"][name]
         return {"code_hash": s["code_hash"], "hash_type": s["hash_type"], "args": args}
 
-    def code_dep(self, name):
-        s = self.dep["scripts"][name]
+    def code_dep(self, name, dep=None):
+        s = (dep or self.dep)["scripts"][name]
         return {"out_point": {"tx_hash": s["tx_hash"], "index": hex(s["index"])}, "dep_type": "code"}
+
+    def dep_of(self, job):
+        """The CSR deployment a job was created on."""
+        rh = job.get("registry") or (self.legacy[0]["registry_type_hash"] if self.legacy else None)
+        return self.deps.get(rh, self.dep)
 
     def secp_dep(self):
         sd = self.state.d.get("secp_dep")
@@ -558,11 +575,11 @@ class Sim:
     def service_hash(self):
         return self.state.d.get("service", {}).get("code_hash")
 
-    def job_type(self):
-        return self.script("job_type", self.service_hash())
+    def job_type(self, dep=None):
+        return self.script("job_type", self.service_hash(), dep)
 
-    def job_lock(self):
-        return self.script("job_lock", self.dep["registry_type_hash"])
+    def job_lock(self, dep=None):
+        return self.script("job_lock", (dep or self.dep)["registry_type_hash"], dep)
 
     def free_cells(self):
         cells = self.rpc.cells(self.lock, "lock", {"script_len_range": ["0x0", "0x1"],
@@ -620,6 +637,27 @@ class Sim:
             if need_fee <= fee:
                 return tx, chosen, fee
             fee = need_fee
+        raise RuntimeError("fee did not converge")
+
+    def build_refund(self, job_in, max_fee, deps):
+        """A refund on the job lock's refund path (CSR 0.7.1 contracts): the job cell is the only input (index 0),
+        output 0 is a plain cell of the simulator with the job's capacity minus the fee, at most max_fee. No
+        signature: the job lock checks the outputs only, and the job type accepts a consumed job cell."""
+        cap = job_in["capacity"]
+        fee = 1000
+        for _ in range(4):
+            tx = {
+                "version": "0x0", "cell_deps": list(deps), "header_deps": [],
+                "inputs": [{"since": job_in["since"], "previous_output": job_in["out_point"]}],
+                "outputs": [{"capacity": hex(cap - fee), "lock": self.lock, "type": None}],
+                "outputs_data": ["0x"], "witnesses": ["0x"],
+            }
+            need = -(-(len(ser_tx(tx)) + 4) * FEE_RATE // 1000)
+            if need <= fee:
+                if fee > max_fee:
+                    raise RuntimeError("refund fee %d above the job's max_fee %d" % (fee, max_fee))
+                return tx, fee
+            fee = need
         raise RuntimeError("fee did not converge")
 
     def sign(self, tx, group_len):
@@ -895,7 +933,7 @@ class Sim:
         job = {"id": jid, "kind": kind, "mode": mode, "trigger": trigger, "tvalue": tvalue, "runs": runs,
                "runs_done": 0, "tip": tip, "max_fee": max_fee, "capacity": cap, "expiry": expiry,
                "outpoint": "%s:%s" % (h, hex(idx)), "expect": expect, "state": "open", "created": int(time.time()),
-               "settlements": [], "fee": fee}
+               "settlements": [], "fee": fee, "registry": self.dep["registry_type_hash"]}
         if extra:
             job.update(extra)
         if not self.dry:
@@ -1017,10 +1055,12 @@ class Sim:
         if not jobs:
             return 0
         seen, txs = set(), []
-        for e in self.rpc.transactions(self.job_type(), "type", frm, to):
-            if e["io_type"] == "input" and e["tx_hash"] not in seen:
-                seen.add(e["tx_hash"])
-                txs.append(e)
+        deps = {self.dep_of(j)["registry_type_hash"]: self.dep_of(j) for j in jobs.values()}
+        for dep in deps.values():  # the job type of each deployment that still has open jobs
+            for e in self.rpc.transactions(self.job_type(dep), "type", frm, to):
+                if e["io_type"] == "input" and e["tx_hash"] not in seen:
+                    seen.add(e["tx_hash"])
+                    txs.append(e)
         txs.sort(key=lambda e: (int(e["block_number"], 16), int(e.get("tx_index", "0x0"), 16)))
         n = 0
         for e in txs:
@@ -1082,13 +1122,17 @@ class Sim:
         pending_in = set()
         for p in self.state.d["pending"].values():
             pending_in.update(p["inputs"])
-        try:
-            cells = self.rpc.cells(self.job_type(), "type", limit=200, max_pages=5)
-        except RpcError as e:
-            log(self.dir, "orphan_scan_failed", error=str(e))
-            return
+        cells = []
+        for dep in self.deps.values():
+            try:
+                for c in self.rpc.cells(self.job_type(dep), "type", limit=200, max_pages=5):
+                    if c["output"]["lock"] == self.job_lock(dep):
+                        cells.append((dep, c))
+            except RpcError as e:
+                log(self.dir, "orphan_scan_failed", error=str(e))
+                return
         inv_t = {v: k for k, v in TRIGGERS.items()}
-        for c in cells:
+        for dep, c in cells:
             key = c["out_point"]["tx_hash"] + ":" + c["out_point"]["index"]
             if key in tracked or key in pending_in:
                 continue
@@ -1117,7 +1161,7 @@ class Sim:
                  "runs": job["runs"], "runs_done": 0, "tip": job["tip"], "max_fee": job["max_fee"], "capacity": cap,
                  "expiry": job["expiry_block"], "outpoint": key, "expect": expect, "state": "open",
                  "created": int(time.time()), "settlements": [], "fee": 0, "adopted": True,
-                 "block": int(c["block_number"], 16)}
+                 "block": int(c["block_number"], 16), "registry": dep["registry_type_hash"]}
             if not self.dry:
                 self.state.d["jobs"][jid] = j
             self.warn("job_adopted", "untracked job cell %s (%s, expiry %d, tip now %d) is tracked again"
@@ -1127,9 +1171,14 @@ class Sim:
     def on_job_consumed(self, job, tx, i, block):
         h = tx["hash"]
         own = [k for k, inp in enumerate(tx["inputs"]) if k != i and self.is_own(inp)]
-        if own:  # our refund
+        if own or self.is_refund_path(job, tx, i):
+            # a refund: ours (CSR <= 0.7.0 contracts: signed with an own input) or by anybody (0.7.1: the job
+            # input alone, refund at the job input's index, no signature)
+            by_us = bool(own) or job["state"] == "refunding"
             job["state"] = "refunded"
             job["end_block"] = block
+            if not by_us:
+                self.state.stat("refunded_by_other")
             outcome = "refunded"
             sw = self.state.d["switches"].get(job.get("switch"), {})
             if job["expect"] == "crt" and sw.get("consumed_block") is not None and not job["settlements"]:
@@ -1139,7 +1188,7 @@ class Sim:
             elif job["settlements"]:
                 outcome = "refunded_after_%d_runs" % len(job["settlements"])
             self.state.stat(outcome)
-            log(self.dir, "job_refunded", id=job["id"], kind=job["kind"], tx=h, outcome=outcome)
+            log(self.dir, "job_refunded", id=job["id"], kind=job["kind"], tx=h, outcome=outcome, by_us=by_us)
             return
         # a runner's settlement: inputs [runner wallet cell, job, ...], outputs [wallet + tip, job/refund, ...]
         problems = []
@@ -1158,7 +1207,7 @@ class Sim:
         if out_i is None:
             problems.append("no output at the job index")
         elif left >= 1:
-            if out_i.get("type") != self.job_type() or int(out_i["capacity"], 16) < floor:
+            if out_i.get("type") != self.job_type(self.dep_of(job)) or int(out_i["capacity"], 16) < floor:
                 problems.append("recreated job wrong")
         else:
             if script_hash(out_i["lock"]) != self.lock_hash or int(out_i["capacity"], 16) < floor:
@@ -1197,6 +1246,19 @@ class Sim:
         log(self.dir, "job_settled", id=job["id"], kind=job["kind"], tx=h, runner=runner, tip_ckb=got / CKB,
             runs_left=max(left, 0), problems=problems)
 
+    def is_refund_path(self, job, tx, i):
+        """The job lock's refund path: the job input's since is an absolute block number at or after the expiry,
+        and output i (the job input's index) is a plain cell of the simulator with at least capacity − max_fee.
+        A settlement of the last run also pays output i to the simulator, but keeps the tip (≥ 1 CKB) out of it."""
+        since = int(tx["inputs"][i].get("since", "0x0"), 16)
+        if since >> 56 != 0 or (since & 0x00FF_FFFF_FFFF_FFFF) < job["expiry"]:
+            return False
+        if i >= len(tx["outputs"]):
+            return False
+        o = tx["outputs"][i]
+        return (o["lock"] == self.lock and not o.get("type") and tx["outputs_data"][i] in ("0x", "")
+                and int(o["capacity"], 16) >= job.get("capacity", 0) - job.get("max_fee", 0))
+
     def is_own(self, inp):
         op = inp["previous_output"]
         prev = self.rpc.call("get_transaction", op["tx_hash"])["transaction"]
@@ -1222,10 +1284,15 @@ class Sim:
                 continue  # consumed: follow() will see it
             cap = int(live["cell"]["output"]["capacity"], 16)
             job_in = {"out_point": {"tx_hash": tx_h, "index": idx}, "capacity": cap, "since": hex(j["expiry"])}
+            dep = self.dep_of(j)
+            deps = [self.code_dep("job_lock", dep), self.code_dep("job_type", dep)]
             try:
-                tx, chosen, fee = self.build([], [], extra_inputs=[job_in],
-                                             deps=[self.code_dep("job_lock"), self.code_dep("job_type")])
-                self.send(tx, chosen + [job_in], "refund_" + j["id"])
+                if dep.get("refund_style") == "signed":  # the Oct 2026 contracts: an own input signs
+                    tx, chosen, fee = self.build([], [], extra_inputs=[job_in], deps=deps)
+                    self.send(tx, chosen + [job_in], "refund_" + j["id"])
+                else:
+                    tx, fee = self.build_refund(job_in, j.get("max_fee", 0), deps)
+                    self.send(tx, [job_in], "refund_" + j["id"])
                 if not self.dry:
                     j["state"] = "refunding"
                     self.state.month()["fees"] += fee
@@ -1333,6 +1400,12 @@ class Sim:
                                                              for k, v in self.state.d["runners_seen"].items()},
             "anomalies": self.state.d["anomalies"][-10:], "warnings": self.state.d["warnings"][-10:],
             "pending_txs": len(self.state.d["pending"]),
+            "deployment": {"registry_type_hash": self.dep["registry_type_hash"],
+                           "job_lock": self.dep["scripts"]["job_lock"]["code_hash"],
+                           "legacy": [d["registry_type_hash"] for d in self.legacy],
+                           "open_jobs_by_registry": {rh: sum(1 for j in jobs if j["state"] in ("open", "refunding")
+                                                             and self.dep_of(j)["registry_type_hash"] == rh)
+                                                     for rh in self.deps}},
             "open_jobs": [{"id": j["id"], "kind": j["kind"], "state": j["state"], "expiry": j["expiry"],
                            "outpoint": j["outpoint"], "runs_left": j["runs"] - len(j["settlements"])}
                           for j in jobs if j["state"] in ("open", "refunding")],

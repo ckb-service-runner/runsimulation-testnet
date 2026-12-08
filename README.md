@@ -8,7 +8,7 @@ If you operate a CSR runner on testnet, this gives your node real work and real 
 
 ## What it exercises
 
-Every job is a real `csr-job-type` + `csr-job-lock` cell of the deployed CSR contracts (v3), paid for by the simulator. The job cell *is* the escrow: its CKB can only leave as tip-plus-change to a registered runner on a valid run, or back to the simulator after expiry.
+Every job is a real `csr-job-type` + `csr-job-lock` cell of the CSR contracts deployed on testnet (since runsim 0.3.0: the **CSR 0.7.1** contracts of 8 Dec 2026, `deployments/csr-testnet.json`), paid for by the simulator. The job cell *is* the escrow: its CKB can only leave as tip-plus-change to a registered runner on a valid run, or back to the simulator after expiry.
 
 | Kind | Job | Expected outcome | CSR part under test |
 |---|---|---|---|
@@ -26,6 +26,17 @@ A share of the jobs is **addressed to one registered runner** (`assign_fraction`
 **Keeping track of its jobs.** Each tick follows the job cells up to the node's *indexer* tip (never past it), applies consumptions in chain order, and checks that every job it thinks is open still sits on a live cell; one that does not is scanned again from the block that created that cell (`job_reconciled`). A sent transaction the node does not know (`unknown`) is not given up: it is re-broadcast every 20 minutes while its inputs are live, and dropped only when an input was spent by another transaction or after 6 hours. Any live job cell that refunds to the simulator but is not tracked (for example a creation that landed after it was dropped) is tracked again (`job_adopted`) and refunded after expiry like any other. These events, and a job that landed already expired (`job_landed_expired`), are **warnings**: shown in `status` under `warnings`, logged as `WARNING`, not anomalies, because the contracts did nothing wrong. `status` also lists `open_jobs`.
 
 Honest limits: CRT has no code yet, so `crt` simulates its on-chain pattern with the simulator's own switch cells, not CRT's key handling. `crowdcell` reads CrowdCell cells but does not finalize campaigns (CrowdCell's own bot does that).
+
+## CSR versions
+
+| runsim | Posts jobs on | Runners that can serve them |
+|---|---|---|
+| 0.1.0 – 0.2.0 | Oct 2026 contracts (registry type hash `0xcbde41dc…73f0`) | CSR before 0.7.1, registered there |
+| 0.3.0 | CSR 0.7.1 contracts (registry type hash `0x8944c877…f4dd`) | CSR 0.7.1 or later, registered again after the 0.7.1 redeploy |
+
+Every redeploy of the job lock comes with a new registry type hash, so a runner only sees the jobs of the deployment it is registered on. After a CSR contract redeploy, copy the new `deployments/testnet.json` of the CSR repository to `deployments/csr-testnet.json` and move the old file to `legacy_deployments`: jobs already posted there are still followed and refunded with that deployment's scripts and refund rule (`refund_style`).
+
+Refunds follow the job lock of their deployment. On the 0.7.1 contracts the refund is the job input alone, with a plain cell of the simulator holding the job's capacity minus the fee (at most `max_fee`) at the job input's index; no signature is needed, so anybody may send it (counted as `refunded_by_other`). On the Oct 2026 contracts the simulator signs with one of its own cells.
 
 ## How it is built
 
@@ -62,7 +73,7 @@ Update: `cd runsimulation-testnet && git pull && sudo bash deploy/install.sh` (k
 
 ## Take part as a runner
 
-On a CSR runner (v0.4.x, registered on testnet, `runtime.enabled = true`):
+On a CSR runner (0.7.1 or later, registered on the 0.7.1 testnet contracts, `runtime.enabled = true`):
 
 ```sh
 csr service add-onchain --outpoint 0xbc779b173b86d9f1f737a70673e9ff04e0a12ce5ccf9d921a9c83725d04e1bf1:0

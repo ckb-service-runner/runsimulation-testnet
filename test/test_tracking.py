@@ -98,7 +98,7 @@ class FakeRpc(sim.Rpc):
             return {"objects": out, "last_cursor": "0x"}
         if method == "send_transaction":
             self.sent.append(p[0])
-            return p[0].get("hash")
+            return sim.b2h(sim.tx_hash(p[0]))
         raise AssertionError("unexpected RPC " + method)
 
 
@@ -137,7 +137,8 @@ class Tracking(unittest.TestCase):
         self.s.state.d["jobs"]["j1"] = {
             "id": "j1", "kind": "every", "mode": "ok", "trigger": "every", "tvalue": 5, "runs": 3, "runs_done": 0,
             "tip": 2 * CKB, "max_fee": 100000, "capacity": 400 * CKB, "expiry": 2000, "outpoint": h(1) + ":0x0",
-            "expect": "settle", "state": "open", "created": 0, "settlements": [], "fee": 0}
+            "expect": "settle", "state": "open", "created": 0, "settlements": [], "fee": 0,
+            "registry": self.s.dep["registry_type_hash"]}
 
     def test_every_runs_in_one_scan(self):
         self.every_chain()
@@ -181,7 +182,8 @@ class Tracking(unittest.TestCase):
         self.s.state.d["pending"][h(2)] = {"inputs": [h(50) + ":0x0"], "label": "create_fail", "tx": tx,
                                           "at": now - 9600, "sent_at": now - 9600}
         self.s.state.d["jobs"]["f1"] = {"id": "f1", "kind": "fail", "outpoint": h(2) + ":0x0", "state": "open",
-                                        "expiry": 950, "runs": 1, "settlements": []}
+                                        "expiry": 950, "runs": 1, "settlements": [],
+                                        "registry": self.s.dep["registry_type_hash"]}
         self.s.refresh_pending()  # 2 h 40 min, inputs live: kept and re-broadcast, not dropped
         self.assertIn(h(2), self.s.state.d["pending"])
         self.assertEqual(len(self.rpc.sent), 1)
@@ -218,6 +220,130 @@ class Tracking(unittest.TestCase):
         self.s.refresh_pending()
         self.assertEqual(self.s.state.d["jobs"]["f2"]["block"], 960)
         self.assertEqual(self.s.state.d["warnings"][-1]["kind"], "job_landed_expired")
+
+
+class Contracts071(unittest.TestCase):
+    """CSR 0.7.1 redeployed the testnet contracts (8 Dec 2026). New jobs go to the new deployment; a refund there is
+    the job input alone with the refund at the job input's index; jobs on the Oct 2026 contracts are still followed
+    and refunded the old way."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        cfg = sim.load_config(None)
+        cfg["data_dir"] = self.dir
+        self.s = sim.Sim(cfg)
+        self.rpc = FakeRpc()
+        self.s.rpc = self.rpc
+        self.s.state.d["service"] = {"code_hash": SERVICE}
+        self.s.state.d["secp_dep"] = {"tx_hash": h(999), "index": "0x0"}
+        self.new = self.s.dep
+        self.old = self.s.legacy[0]
+
+    def test_deployments(self):
+        self.assertEqual(self.new["registry_type_hash"],
+                         "0x8944c8771aa8e69148ac9e52accf9b1507d460a468ce09562cd77e149bcbf4dd")
+        self.assertEqual(self.new["scripts"]["job_lock"]["code_hash"],
+                         "0x53acb984728884282457ac353173bb806a96e14e26a58d0af6ad23565b5fae2b")
+        self.assertEqual(self.old["registry_type_hash"],
+                         "0xcbde41dc5ccedda96c6ceaa441317817eb35630859a50f4c8b5fc4a2226173f0")
+        self.assertEqual(self.s.job_lock()["args"], self.new["registry_type_hash"])
+
+    def job(self, dep, n, expiry=950, mode="fail"):
+        data = sim.encode_job("on_demand", 0, 2 * CKB, 100000, 1000000, sim.sim_payload(mode, b"n" * 8),
+                              expiry, self.s.lock_hash, 1)
+        cap = 300 * CKB
+        o = {"capacity": hex(cap), "lock": self.s.job_lock(dep), "type": self.s.job_type(dep)}
+        self.rpc.add_tx(h(n), [], [o], [sim.b2h(data)], 900)
+        j = {"id": "j%d" % n, "kind": mode, "mode": mode, "trigger": "on_demand", "tvalue": 0, "runs": 1,
+             "runs_done": 0, "tip": 2 * CKB, "max_fee": 100000, "capacity": cap, "expiry": expiry,
+             "outpoint": h(n) + ":0x0", "expect": "never" if mode == "fail" else "settle", "state": "open",
+             "created": 0, "settlements": [], "fee": 0}
+        if dep is self.new:
+            j["registry"] = dep["registry_type_hash"]
+        self.s.state.d["jobs"][j["id"]] = j
+        return j
+
+    def test_refund_on_the_new_contracts(self):
+        j = self.job(self.new, 5)
+        self.s.refunds(1000)
+        self.assertEqual(len(self.rpc.sent), 1)
+        tx = self.rpc.sent[0]
+        self.assertEqual(len(tx["inputs"]), 1)
+        self.assertEqual(tx["inputs"][0], {"since": hex(950), "previous_output": {"tx_hash": h(5), "index": "0x0"}})
+        out = tx["outputs"][0]
+        fee = j["capacity"] - int(out["capacity"], 16)
+        self.assertEqual((out["lock"], out["type"], tx["outputs_data"]), (self.s.lock, None, ["0x"]))
+        self.assertTrue(0 < fee <= j["max_fee"])
+        self.assertEqual([d["out_point"]["tx_hash"] for d in tx["cell_deps"]],
+                         [self.new["scripts"]["job_lock"]["tx_hash"], self.new["scripts"]["job_type"]["tx_hash"]])
+        self.assertEqual(j["state"], "refunding")
+        # committed: followed as our refund
+        th = sim.b2h(sim.tx_hash(tx))
+        tx["hash"] = th
+        self.rpc.txs[th] = {"tx": tx, "block": 1001, "status": "committed"}
+        self.s.state.d["scan_from"] = 1001
+        self.rpc.tip_n = 1002
+        self.s.follow(1002)
+        self.assertEqual(j["state"], "refunded")
+        self.assertNotIn("refunded_by_other", self.s.state.d["stats"])
+        self.assertEqual(self.s.state.d["anomalies"], [])
+
+    def test_legacy_job_is_refunded_the_old_way(self):
+        self.rpc.add_tx(h(50), [], [{"capacity": hex(10000 * CKB), "lock": self.s.lock, "type": None}], ["0x"], 500)
+        self.s.free_cells = lambda: [{"out_point": {"tx_hash": h(50), "index": "0x0"}, "capacity": 10000 * CKB}]
+        j = self.job(self.old, 6)
+        self.assertNotIn("registry", j)  # as runsim <= 0.2.0 stored it
+        self.s.refunds(1000)
+        tx = self.rpc.sent[0]
+        self.assertEqual(len(tx["inputs"]), 2)
+        self.assertEqual(tx["inputs"][1]["previous_output"], {"tx_hash": h(6), "index": "0x0"})
+        deps = [d["out_point"]["tx_hash"] for d in tx["cell_deps"]]
+        self.assertIn(self.old["scripts"]["job_lock"]["tx_hash"], deps)
+        self.assertNotIn(self.new["scripts"]["job_lock"]["tx_hash"], deps)
+
+    def test_refund_by_somebody_else(self):
+        j = self.job(self.new, 7)
+        out = {"capacity": hex(j["capacity"] - 500), "lock": self.s.lock, "type": None}
+        tx = self.rpc.add_tx(h(8), [(h(7), 0)], [out], ["0x"], 1001)
+        tx["inputs"][0]["since"] = hex(950)
+        self.s.state.d["scan_from"] = 1001
+        self.rpc.tip_n = 1002
+        self.s.follow(1002)
+        self.assertEqual(j["state"], "refunded")
+        self.assertEqual(self.s.state.d["stats"].get("refunded_by_other"), 1)
+        self.assertEqual(self.s.state.d["anomalies"], [])
+
+    def test_old_and_new_jobs_followed_together(self):
+        a, b = self.job(self.old, 9, mode="ok"), self.job(self.new, 10, mode="ok")
+        for n, dep in ((11, self.old), (12, self.new)):
+            self.rpc.add_tx(h(n), [(h(9 if dep is self.old else 10), 0)],
+                            [{"capacity": hex(400 * CKB), "lock": self.s.lock, "type": None}], ["0x"], 1001)
+            self.rpc.txs[h(n)]["tx"]["inputs"][0]["since"] = hex(950)
+        self.s.state.d["scan_from"] = 1001
+        self.rpc.tip_n = 1002
+        self.s.follow(1002)
+        self.assertEqual((a["state"], b["state"]), ("refunded", "refunded"))
+
+    def test_orphan_on_the_old_deployment_keeps_its_deployment(self):
+        self.job(self.old, 13)
+        del self.s.state.d["jobs"]["j13"]
+        self.s.adopt_orphans(1000)
+        adopted = [j for j in self.s.state.d["jobs"].values() if j.get("adopted")]
+        self.assertEqual(len(adopted), 1)
+        self.assertEqual(adopted[0]["registry"], self.old["registry_type_hash"])
+
+    def test_new_jobs_use_the_new_deployment(self):
+        self.s.balance = lambda: 100000 * CKB
+        self.s.budget_left = lambda: 100000 * CKB
+        self.s.build = lambda outs, datas, deps=(): (
+            {"version": "0x0", "cell_deps": list(deps), "header_deps": [], "inputs": [], "outputs": outs,
+             "outputs_data": datas, "witnesses": []}, [], 1000)
+        job, _ = self.s.create_job("ok", "ok", "on_demand", 0, 1, sim.sim_payload("ok", b"n" * 8), 2500, "settle")
+        tx = self.rpc.sent[0]
+        self.assertEqual(tx["outputs"][0]["lock"]["code_hash"], self.new["scripts"]["job_lock"]["code_hash"])
+        self.assertEqual(tx["outputs"][0]["lock"]["args"], self.new["registry_type_hash"])
+        self.assertEqual(tx["outputs"][0]["type"]["code_hash"], self.new["scripts"]["job_type"]["code_hash"])
+        self.assertEqual(job["registry"], self.new["registry_type_hash"])
 
 
 if __name__ == "__main__":
